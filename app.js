@@ -90,11 +90,12 @@
   }
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const attr = (t) => String(t).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+  // dir_action=navigate: sul telefono Google Maps parte subito in navigazione (Mappe di Apple aspetta «Vai»)
   const linkNavigazione = (lat, lon) =>
-    `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}&travelmode=driving`;
+    `https://www.google.com/maps/dir/?api=1&destination=${lat},${lon}&travelmode=driving&dir_action=navigate`;
   // Navigatore verso l'arrivo del percorso con una sosta alla colonnina
   const linkTappa = (d, p) =>
-    `https://www.google.com/maps/dir/?api=1&destination=${p.arrivo[0]},${p.arrivo[1]}&waypoints=${d.la},${d.lo}&travelmode=driving`;
+    `https://www.google.com/maps/dir/?api=1&destination=${p.arrivo[0]},${p.arrivo[1]}&waypoints=${d.la},${d.lo}&travelmode=driving&dir_action=navigate`;
   const nomePotenza = () => DL.POTENZE[stato.potenza].breve;
   // Prezzo in centesimi con la "c" piccola accanto (un solo elemento, per restare centrato)
   const conC = (p) => `<span>${DL.formattaCent(p)}<small>c</small></span>`;
@@ -164,8 +165,9 @@
   }
   document.addEventListener("touchend", sbloccaVoce, { passive: true });
   document.addEventListener("click", sbloccaVoce, { passive: true });
+  let inAscolto = false; // mentre ascolta «Ti porto lì?» la pagina non suona: il suono fermerebbe il microfono
   function suona(note, volume) {
-    if (!suoniAttivi || !audio || document.hidden) return;
+    if (!suoniAttivi || !audio || document.hidden || inAscolto) return;
     if (audio.state !== "running") { audio.resume().catch(() => {}); if (audio.state !== "running") return; }
     const t0 = audio.currentTime + 0.02;
     for (const [freq, inizio, durata] of note) {
@@ -267,10 +269,30 @@
   const guasta = (d) => d.posti > 0 && d.guasti >= d.posti;
 
   // ---------- Rendering ----------
-  const OPZ_POPUP = { maxWidth: 360, minWidth: 270, autoPanPadding: [16, 90] };
+  // Riquadri larghi al massimo il 70% dello schermo (32 px: margini interni e bordo del riquadro)
+  const OPZ_POPUP = {
+    get maxWidth() { return Math.min(360, Math.floor(window.innerWidth * 0.7) - 32); },
+    get minWidth() { return Math.min(270, Math.floor(window.innerWidth * 0.7) - 32); },
+    // lo spostamento lo fa liberaRiquadro, che misura i pulsanti veri
+    autoPan: false
+  };
+  // Numeri con la virgola letti come numeri: «1 virgola 14» e non «uno virgola uno quattro»,
+  // «0 virgola 059» → «zero virgola zero cinquantanove». Stessa regola di Qui-Distributori.
+  function numeroParlato(n, decimali) {
+    const [intero, dec] = Number(n).toFixed(decimali ?? 2).split(".");
+    const resto = (dec || "").replace(/^0+/, "");
+    if (!resto) return intero;
+    return intero + " virgola " + "zero ".repeat(dec.length - resto.length) + resto;
+  }
   function distanzaParlata(m) {
     if (m < 1000) return Math.round(m / 10) * 10 + " metri";
     return (m / 1000).toFixed(1).replace(".", ",") + " chilometri";
+  }
+
+  // Solo il giorno, senza l'ora: «oggi», «ieri», «3 giorni fa»
+  function quando(data) {
+    const g = DL.giorniDa(data);
+    return g == null ? "" : g <= 0 ? "oggi" : g === 1 ? "ieri" : g + " giorni fa";
   }
 
   function popupColonnina(d) {
@@ -287,23 +309,30 @@
     const tag = [];
     if (d.h) tag.push('<span class="tag h24">Aperta 24 ore</span>');
     righe.push(`<p class="pop-posti"><b>${DL.testoPosti(d.posti)}</b> · fino a <b>${DL.formattaKw(d.kw)}</b> ${tag.join(" ")}</p>`);
-    voce.push(`${DL.testoPosti(d.posti)}, fino a ${String(d.kw).replace(".", ",")} chilowatt.`);
+    voce.push(`${DL.testoPosti(d.posti)}, fino a ${numeroParlato(d.kw, 1)} chilowatt.`);
     if (d.prezzo != null) {
       righe.push(`<p class="pop-prezzo ${d.fascia}"><b>${DL.formattaCent(d.prezzo)}</b> centesimi/kWh</p>`);
       voce.push(`${DL.formattaCent(d.prezzo)} centesimi al chilowattora senza abbonamento.`);
-      const extra = [];
-      if (d.attivazione) extra.push(`${DL.formattaEuro(d.attivazione)} € di attivazione`);
-      if (d.minuto) extra.push(`${DL.formattaEuro(d.minuto, d.minuto < 0.1 ? 3 : 2)} €/min`);
+      const extra = [], extraVoce = [];
+      if (d.attivazione) {
+        extra.push(`${DL.formattaEuro(d.attivazione)} € di attivazione`);
+        extraVoce.push(`${numeroParlato(d.attivazione)} euro di attivazione`);
+      }
+      if (d.minuto) {
+        const dec = d.minuto < 0.1 ? 3 : 2;
+        extra.push(`${DL.formattaEuro(d.minuto, dec)} €/min`);
+        extraVoce.push(`${numeroParlato(d.minuto, dec)} euro al minuto`);
+      }
       if (extra.length) {
         righe.push(`<p>più ${extra.join(" e ")}</p>`);
-        voce.push(`Più ${extra.join(" e ").replace("€/min", "euro al minuto").replace("€ di", "euro di")}.`);
+        voce.push(`Più ${extraVoce.join(" e ")}.`);
       }
       const zona = stato.percorso ? "sul percorso" : "in zona";
       if (d.fascia === "economico") voce.push("Tra le più economiche " + zona + ".");
       else if (d.fascia === "caro") voce.push("Tra le più care " + zona + ".");
       righe.push(d.fontePrezzo === "O"
         ? `<p class="avviso-lieve">Prezzo indicativo dell'app dell'operatore senza abbonamento${indice && indice.fonte_operatori ? " (" + esc(indice.fonte_operatori) + ")" : ""}: controlla prima di ricaricare</p>`
-        : "<p>Prezzo senza abbonamento comunicato alla PUN</p>");
+        : `<p>Prezzo senza abbonamento comunicato alla PUN ${esc(quando(d.dataPrezzo))}</p>`);
     } else {
       righe.push('<p class="avviso-lieve">Prezzo non comunicato</p>');
       voce.push("Prezzo non comunicato.");
@@ -452,8 +481,12 @@
     lista.slice(0, 200).forEach((d) => ol.appendChild(voceLista(d)));
   }
 
-  function mostra(d) {
+  let introVoce = "", timerIntro;
+  function mostra(d, intro) {
     if (!d) return;
+    introVoce = intro || "";
+    clearTimeout(timerIntro);
+    timerIntro = setTimeout(() => { introVoce = ""; }, 3000);
     stato.seguiGps = false;
     mappa.setView([d.la, d.lo], Math.max(mappa.getZoom(), 15));
     const m = markerPerId.get(d.id);
@@ -579,8 +612,8 @@
     lineaPercorso = L.polyline(p.perc.punti, { color: blu, weight: 5, opacity: .9, interactive: false }).addTo(livelli.raggio);
     const pin = (cls, testo) => L.divIcon({ className: "", html: `<div class="perc-pin ${cls}">${testo}</div>`, iconSize: [26, 26], iconAnchor: [13, 13] });
     const pts = p.perc.punti;
-    L.marker(pts[0], { icon: pin("da", "A"), interactive: false, zIndexOffset: 900 }).addTo(livelli.raggio);
-    L.marker(pts[pts.length - 1], { icon: pin("a", "B"), interactive: false, zIndexOffset: 900 }).addTo(livelli.raggio);
+    L.marker(pts[0], { icon: pin("da", "P"), interactive: false, zIndexOffset: 900 }).addTo(livelli.raggio);
+    L.marker(pts[pts.length - 1], { icon: pin("a", "A"), interactive: false, zIndexOffset: 900 }).addTo(livelli.raggio);
   }
 
   function aggiornaModoPercorso() {
@@ -704,13 +737,16 @@
     } else toast("Posizione non ancora disponibile.");
   });
   $("btn-aggiorna").addEventListener("click", () => carica(true));
+  // Prima del testo del riquadro si dice perché è stata scelta
+  const nomeBreve = (t) => String(t || "").split(",")[0].trim();
   $("btn-economico").addEventListener("click", () => {
     const d = piuEconomico();
-    if (d) mostra(d); else toast(stato.percorso ? "Nessun prezzo disponibile lungo il percorso." : "Nessun prezzo disponibile in questo raggio.");
+    const p = stato.percorso;
+    if (d) mostra(d, p ? `Verso ${nomeBreve(p.a)}, la più economica sulla strada.` : "La più economica."); else toast(stato.percorso ? "Nessun prezzo disponibile lungo il percorso." : "Nessun prezzo disponibile in questo raggio.");
   });
   $("btn-vicino").addEventListener("click", () => {
     const d = piuVicino();
-    if (d) mostra(d); else toast(stato.percorso ? "Nessuna colonnina funzionante più avanti sul percorso." : "Nessuna colonnina funzionante in questo raggio.");
+    if (d) mostra(d, stato.percorso ? "La prossima sulla strada." : "La più vicina."); else toast(stato.percorso ? "Nessuna colonnina funzionante più avanti sul percorso." : "Nessuna colonnina funzionante in questo raggio.");
   });
 
   $("raggio").value = String(stato.raggio);
@@ -824,7 +860,7 @@
   if (sintesi && "onvoiceschanged" in sintesi) {
     sintesi.addEventListener("voiceschanged", () => { voceScelta = undefined; });
   }
-  function leggi(testo) {
+  function leggi(testo, fine) {
     if (!sintesi || !testo) return;
     sintesi.cancel();
     const u = new SpeechSynthesisUtterance(testo);
@@ -832,15 +868,111 @@
     const v = vocItaliana();
     if (v) u.voice = v;
     u.rate = 1;
+    if (fine) u.onend = fine;
     sintesi.speak(u);
   }
+
+  // ---------- «Ti porto lì?» a voce ----------
+  // Dopo la lettura del riquadro, e una pausa per guardare lo schermo, l'app chiede «Ti porto lì?»
+  // e ascolta la risposta: se dici «sì» fa come il pulsante «Portami qui» (sul percorso: «Fermati
+  // qui e prosegui», con la colonnina come tappa). Ascolta con il riconoscimento vocale del browser.
+  let domanda = leggiPref("domanda", "3");
+  let giroDomanda = 0;   // cambia a ogni riquadro aperto o chiuso: annulla domande vecchie
+  const Riconoscimento = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const puoAscoltare = !!Riconoscimento;
+  function ascolta() {
+    if (!Riconoscimento) return Promise.resolve("");
+    return new Promise((ok) => {
+      const r = new Riconoscimento();
+      r.lang = "it-IT"; r.interimResults = false; r.maxAlternatives = 3;
+      let fatto = false;
+      const fine = (t) => { if (!fatto) { fatto = true; inAscolto = false; ok(t); } };
+      r.onresult = (e) => fine(Array.from(e.results[0] || []).map((a) => a.transcript).join(" "));
+      r.onerror = () => fine("");
+      r.onend = () => fine("");
+      inAscolto = true;
+      try { r.start(); } catch (err) { fine(""); }
+      setTimeout(() => { try { r.stop(); } catch (err) { /* già fermo */ } }, 8000);
+    });
+  }
+  const RISPOSTA_SI = /(^|[^a-zà-ù])(s[iì]|certo|ok|okay|vai|andiamo|portami|perfetto|volentieri)(?![a-zà-ù])/i;
+  function apriNavigatore(url) {
+    const w = window.open(url, "_blank", "noopener");
+    if (!w) location.href = url;
+  }
+  function chiediSePortare(pop, giro) {
+    const tappa = pop.querySelector(".pop-tappa");
+    const link = tappa || pop.querySelector(".pop-vai");
+    if (!link || domanda === "no" || !puoAscoltare || giro !== giroDomanda) return;
+    setTimeout(() => {
+      if (giro !== giroDomanda) return;
+      leggi(tappa ? "Ti porto lì e poi a destinazione?" : "Ti porto lì?", async () => {
+        if (giro !== giroDomanda) return;
+        const risposta = await ascolta();
+        if (giro !== giroDomanda) return;
+        if (RISPOSTA_SI.test(risposta)) {
+          leggi(tappa ? "Ti porto lì e poi a destinazione." : "Ti porto lì.");
+          apriNavigatore(link.href);
+        }
+      });
+    }, (+domanda || 0) * 1000);
+  }
   mappa.on("popupopen", (e) => {
+    const giro = ++giroDomanda;
     if (!letturaAttiva) return;
     const el = e.popup.getElement && e.popup.getElement();
     const pop = el ? el.querySelector(".pop") : null;
-    if (pop) leggi(pop.dataset.voce);
+    const intro = introVoce;
+    introVoce = "";
+    if (pop) leggi((intro ? intro + " " : "") + pop.dataset.voce, () => chiediSePortare(pop, giro));
   });
-  mappa.on("popupclose", () => { if (sintesi) sintesi.cancel(); });
+  // I riquadri non vanno né sopra né sotto i pulsanti (barra in alto, pulsanti tondi a destra,
+  // pulsanti in basso, barra del percorso). Quando si apre, la mappa si sposta per lasciarlo nella zona libera;
+  // se poi la mappa viene spostata e il riquadro finisce sotto un pulsante, torna al suo posto.
+  function zonaLibera() {
+    const m = mappa.getContainer().getBoundingClientRect();
+    const z = { top: m.top + 12, left: m.left + 12, right: m.right - 12, bottom: m.bottom - 12 };
+    const vis = (el) => el && !el.hidden && el.offsetParent !== null ? el.getBoundingClientRect() : null;
+    const col = vis(document.querySelector(".fab-col"));
+    if (col) z.right = Math.min(z.right, col.left - 8);
+    const az = vis(document.querySelector(".fab-azioni"));
+    if (az) z.bottom = Math.min(z.bottom, az.top - 8);
+    for (const sel of ["#percorso-barra", "#percorso", "#form-cerca"]) {
+      const r = vis(document.querySelector(sel));
+      if (r && r.bottom > z.top) z.top = r.bottom + 8;
+    }
+    return z;
+  }
+  function spostamentoRiquadro(popup) {
+    const el = popup && popup.getElement && popup.getElement();
+    if (!el) return null;
+    const r = el.getBoundingClientRect(), z = zonaLibera();
+    let dx = 0, dy = 0;
+    if (r.right > z.right) dx = r.right - z.right;
+    if (r.left - dx < z.left) dx = r.left - z.left;
+    if (r.bottom > z.bottom) dy = r.bottom - z.bottom;
+    if (r.top - dy < z.top) dy = r.top - z.top; // troppo alto per lo spazio: si vede l'inizio del riquadro
+    return { dx: Math.round(dx), dy: Math.round(dy) };
+  }
+  let riquadroInSpostamento = false;
+  function liberaRiquadro(popup) {
+    const s = spostamentoRiquadro(popup);
+    if (!s || (Math.abs(s.dx) < 2 && Math.abs(s.dy) < 2)) return;
+    riquadroInSpostamento = true;
+    mappa.panBy([s.dx, s.dy], { animate: true, duration: 0.25 });
+  }
+  mappa.on("popupopen", (e) => { requestAnimationFrame(() => liberaRiquadro(e.popup)); });
+  mappa.on("moveend", () => {
+    if (riquadroInSpostamento) { riquadroInSpostamento = false; return; }
+    const popup = mappa._popup;
+    if (!popup || !mappa.hasLayer(popup)) return;
+    liberaRiquadro(popup); // finito sotto un pulsante (spostato dalla persona o dall'app): torna nello spazio libero
+  });
+  window.addEventListener("resize", () => { if (mappa._popup && mappa.hasLayer(mappa._popup)) liberaRiquadro(mappa._popup); });
+  mappa.on("popupclose", () => { giroDomanda++; if (sintesi && (sintesi.speaking || sintesi.pending)) sintesi.cancel(); });
+  if (puoAscoltare && sintesi) $("riga-domanda").hidden = false;
+  $("domanda").value = domanda;
+  $("domanda").addEventListener("change", (e) => { domanda = e.target.value; salvaPref("domanda", domanda); });
   if (!sintesi) { $("riga-lettura").hidden = true; }
   $("lettura").value = letturaAttiva ? "1" : "0";
   $("lettura").addEventListener("change", (e) => {
